@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import nbformat
 import numpy as np
@@ -72,6 +73,110 @@ class TitanicTests(unittest.TestCase):
             self.assertEqual(list(submission.columns), ["PassengerId", "Survived"])
             self.assertEqual(set(submission.Survived), {0, 1})
             self.assertGreater(first.XGBoost.mean(), first.Majority.mean())
+
+
+class InputAndExportTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / "input"
+        self.source.mkdir()
+        self.path = self.root / "submission.csv"
+        self.predictions = pd.DataFrame({"PassengerId": [13, 12], "Survived": [1, 0]})
+        self.train = pd.DataFrame(
+            {
+                "PassengerId": range(1, 11),
+                "Pclass": 2,
+                "Age": 24,
+                "SibSp": 1,
+                "Parch": 0,
+                "Fare": 12,
+                "Sex": "female",
+                "Embarked": "C",
+                "Cabin": 100,
+                "Survived": [0, 1] * 5,
+            }
+        )
+        self.test = (
+            self.train.iloc[:2].drop(columns="Survived").assign(PassengerId=[13, 12])
+        )
+        self.train.to_csv(self.source / "train.csv", index=False)
+
+    def test_bad_test_rows_fail_before_cross_validation(self):
+        examples = [
+            (self.test.assign(PassengerId=[1.0, 11.0]), "PassengerId"),
+            (self.test.assign(PassengerId=[" ", "12"]), "PassengerId"),
+            (self.test.assign(Age=[np.inf, 30]), "Age"),
+            (self.test.assign(Fare=["invalid", "0"]), "Fare"),
+            (self.test.assign(Survived=0), "Survived"),
+            (self.test.iloc[:0], "passengers"),
+        ]
+        for frame, message in examples:
+            frame.to_csv(self.source / "test.csv", index=False)
+            with (
+                self.subTest(message=message),
+                patch.object(demo, "evaluate", side_effect=AssertionError),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                demo.run(self.source, self.path)
+        self.assertFalse(self.path.exists())
+
+    def test_notebook_split_and_refit_reject_overlapping_ids(self):
+        test = self.test.assign(PassengerId=[" 001 ", "12"])
+        with self.assertRaisesRegex(ValueError, "PassengerId"):
+            demo.prepare_split(self.train, test)
+        with self.assertRaisesRegex(ValueError, "PassengerId"):
+            demo.fit_and_predict(self.train, test)
+
+    def test_numeric_cabins_and_fares(self):
+        features, ids = demo.features_engineering(self.test.assign(Fare=["0", "12"]))
+        self.assertTrue(features.HasCabin.eq(1).all())
+        np.testing.assert_allclose(features.LogFare, [0, np.log1p(12)])
+        self.assertEqual(ids.tolist(), [13, 12])
+
+    def test_failed_write_preserves_previous_predictions_and_retry(self):
+        self.path.write_bytes(b"previous")
+
+        def fail(path, **kwargs):
+            path.write_bytes(b"partial")
+            raise OSError("interrupted")
+
+        with (
+            patch.object(pd.DataFrame, "to_csv", side_effect=fail),
+            self.assertRaises(OSError),
+        ):
+            demo.write_submission(self.predictions, self.path, self.source)
+        self.assertEqual(self.path.read_bytes(), b"previous")
+        self.assertFalse(list(self.root.glob(".submission-*")))
+        demo.write_submission(self.predictions, self.path, self.source)
+        pd.testing.assert_frame_equal(pd.read_csv(self.path), self.predictions)
+
+    def test_input_link_cannot_be_overwritten(self):
+        source = self.source / "train.csv"
+        previous = source.read_bytes()
+        try:
+            self.path.hardlink_to(source)
+        except OSError:
+            self.skipTest("Hard links are unavailable")
+        with self.assertRaisesRegex(ValueError, "output path"):
+            demo.write_submission(self.predictions, self.path, self.source)
+        self.assertEqual(source.read_bytes(), previous)
+
+    def test_symlinked_source_outside_input_directory_remains_protected(self):
+        self.path.write_bytes(b"external source")
+        try:
+            (self.source / "test.csv").symlink_to(self.path)
+        except OSError:
+            self.skipTest("Symbolic links are unavailable")
+        with self.assertRaisesRegex(ValueError, "output path"):
+            demo.write_submission(self.predictions, self.path, self.source)
+        self.assertEqual(self.path.read_bytes(), b"external source")
+
+    def test_compressed_csv_uses_final_suffix(self):
+        path = self.path.with_suffix(".csv.gz")
+        demo.write_submission(self.predictions, path, self.source)
+        pd.testing.assert_frame_equal(pd.read_csv(path), self.predictions)
 
 
 if __name__ == "__main__":
