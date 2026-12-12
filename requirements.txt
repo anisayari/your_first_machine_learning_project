@@ -1,0 +1,9 @@
+numpy>=1.26,<3
+pandas>=2.2,<3
+scikit-learn>=1.6,<2
+xgboost-cpu>=3,<4; sys_platform == "linux" and platform_machine == "x86_64"
+xgboost>=3,<4; sys_platform != "linux" or platform_machine != "x86_64"
+matplotlib>=3.8,<4
+seaborn>=0.13,<1
+ipykernel>=6,<8
+nbformat>=5.9,<6
